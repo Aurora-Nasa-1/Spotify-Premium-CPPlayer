@@ -6,9 +6,15 @@ cd "$(dirname "$0")/.."   # cpmodule/
 
 TARGETS=("arm64-v8a" "armeabi-v7a" "x86_64")
 VERSION="${1:-$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)}"
-REPO="${2:-librespot-org/librespot}"
+REPO="${2:-Aurora-Nasa-1/Spotify-Premium-CPPlayer}"
+PYTHON="${PYTHON:-python3}"
 
 echo "Building cp-spotify-module $VERSION for ${TARGETS[*]}..."
+
+if ! command -v "$PYTHON" &> /dev/null; then
+    echo "Error: $PYTHON not found. Set PYTHON to a Python 3 executable." >&2
+    exit 1
+fi
 
 if ! command -v cargo-ndk &> /dev/null; then
     echo "Error: cargo-ndk is not installed. Install via: cargo install cargo-ndk" >&2
@@ -30,13 +36,13 @@ export RUSTFLAGS="-Clink-arg=-Wl,-z,max-page-size=16384"
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ./target/jniLibs \
     build --release --features jni-android
 
-STAGE=./target/cp_stage
-rm -rf "$STAGE"
 for ABI in "${TARGETS[@]}"; do
+    STAGE="./target/cp_stage_$ABI"
+    rm -rf "$STAGE"
     mkdir -p "$STAGE/lib/$ABI"
     find "./target/jniLibs/$ABI" -name "libcp_spotify.so" -exec cp {} "$STAGE/lib/$ABI/" \;
+    "$PYTHON" scripts/pack_module.py --platform android --abi "$ABI" --version "$VERSION" \
+        --stage "$STAGE" --repo "$REPO" --out ./target/cp_out
 done
 
-python3 scripts/pack_module.py --platform android --version "$VERSION" \
-    --stage "$STAGE" --repo "$REPO" --out ./target/cp_out
 echo "Done: ./target/cp_out/"

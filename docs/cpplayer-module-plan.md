@@ -1,5 +1,11 @@
 # librespot → CPPlayer 音源模块方案
 
+> **2026-11-15 更新**：本文件记录最初的 JNI / `apiMap` 方案。实现已迁移到
+> CPPlayer KMP `kmp-sdk-v1` 原生 Provider（JNI 四符号 + C ABI v1 五符号，
+> 无本地 `/api` 端点、无 `apiMap`）。当前结构、清单、登录与播放链路见
+> [cpplayer-sdk-provider.md](cpplayer-sdk-provider.md)。下文 §2、§3、§5 的旧
+> JNI JSON 协议仅作历史参考，不要据此实现或打包。
+
 > 分析对象：本仓库（librespot 0.8.0 fork，Rust Spotify 客户端库）
 > 参照项目：`../CPPlayer-KMP`（Kotlin Multiplatform 播放器，Provider 插件系统）
 > 结论先行：**可行**。librespot 是纯 Rust 库（rustls 可全静态链接、无系统依赖），具备

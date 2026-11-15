@@ -1,10 +1,13 @@
 # 桌面端构建并打包（Windows 默认；macOS/Linux 由 build_desktop.sh 或 -Target 覆盖）。
-# 用法：.\scripts\build_desktop.ps1 [-Target x86_64-pc-windows-msvc] [-Repo owner/repo]
+# 用法：.\scripts\build_desktop.ps1 [-Target x86_64-pc-windows-msvc] [-Repo owner/repo] [-Python path]
 param(
     [string]$Target = "x86_64-pc-windows-msvc",
-    [string]$Repo = "librespot-org/librespot"
+    [string]$Repo = "Aurora-Nasa-1/Spotify-Premium-CPPlayer",
+    [string]$Python = ""
 )
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "python_env.ps1")
+$PythonExe = Resolve-CPPython -Explicit $Python
 Set-Location (Join-Path $PSScriptRoot "..")
 
 $Version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
@@ -29,6 +32,7 @@ Copy-Item "../target/$Target/release/$Entry" $Stage
 
 $OutDir = "./target/cp_out"
 New-Item -ItemType Directory -Force $OutDir | Out-Null
-python scripts/pack_module.py --platform $Platform --version $Version `
+& $PythonExe scripts/pack_module.py --platform $Platform --version $Version `
     --stage $Stage --repo $Repo --out $OutDir
+if ($LASTEXITCODE -ne 0) { throw "pack_module.py failed" }
 Write-Host "Done: $OutDir"

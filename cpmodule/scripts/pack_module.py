@@ -1,26 +1,23 @@
 #!/usr/bin/env python3
-"""CPPlayer 音源模块打包：staging 目录 + manifest.json → 可导入 zip（含 version.json）。
+"""CPPlayer KMP SDK v1 音源模块打包：staging 目录 + manifest.json → 可导入 zip。
 
-用法示例（Android，staging 内已有 lib/<abi>/libcp_spotify.so）：
-    python pack_module.py --platform android --version 0.1.0 \
-        --stage target/cp_stage --repo owner/repo
+用法示例：
+    python pack_module.py --platform android --abi arm64-v8a --version 0.1.0 \
+        --stage target/cp_stage --repo owner/repo --out target/cp_out
+    python pack_module.py --platform windows --version 0.1.0 \
+        --stage target/cp_stage --repo owner/repo --out target/cp_out
 
 桌面端 staging 根下放 cp_spotify.dll / libcp_spotify.dylib / libcp_spotify.so。
-产物：<out>/cp-spotify-module-<platform>-<version>.zip 与 version-<platform>.json
+Android 每个 ABI 单独出包：SDK v1 的 entryPoint 指向包内精确路径，
+多 ABI 共用一个 entryPoint 会让非首个 ABI 的设备找不到库。
 """
+
+from __future__ import annotations
 
 import argparse
 import json
 import zipfile
 from pathlib import Path
-
-API_MAP = {
-    "cloudsearch": "search",
-    "song/url/v1": "song/url",
-    "song/url/v1/302": "song/url",
-    "song/detail": "song/detail",
-    "lyric/new": "lyric",
-}
 
 ENTRY = {
     "android": "libcp_spotify.so",
@@ -29,27 +26,86 @@ ENTRY = {
     "linux": "libcp_spotify.so",
 }
 
+ANDROID_ABIS = {"arm64-v8a", "armeabi-v7a", "x86_64"}
+
 DEFAULT_ABI = {
-    "android": ["arm64-v8a", "armeabi-v7a", "x86_64"],
     "windows": ["x86_64"],
     "macos": ["aarch64"],
     "linux": ["x86_64"],
 }
 
+DEFAULT_REPO = "Aurora-Nasa-1/Spotify-Premium-CPPlayer"
 
-def build_manifest(platform: str, version: str, repo: str) -> dict:
-    zip_name = f"cp-spotify-module-{platform}-{version}.zip"
+CAPABILITIES = [
+    "tracks.search",
+    "tracks.get",
+    "tracks.getMany",
+    "tracks.resolve",
+    "lyrics.get",
+    "playlists.search",
+    "playlists.get",
+    "playlists.tracks",
+    "playlists.user",
+    "albums.search",
+    "albums.get",
+    "artists.search",
+    "artists.get",
+    "artists.tracks",
+    "artists.albums",
+    "accounts.session",
+    "auth.actions",
+]
+
+SETTINGS_SCHEMA = [
+    {
+        "key": "proxy",
+        "label": "HTTP proxy",
+        "type": "string",
+        "placeholder": "http://127.0.0.1:7890",
+        "default": "",
+        "description": "Optional HTTP(S) proxy used for Spotify Web API and librespot session traffic.",
+    },
+    {
+        "key": "stream_port",
+        "label": "Loopback stream port",
+        "type": "string",
+        "placeholder": "0",
+        "default": "0",
+        "description": "0 selects an ephemeral port. A fixed port is only useful when a single provider session is active.",
+    },
+]
+
+QUALITY_OPTIONS = [
+    {"key": "ogg96", "label": "Spotify 96 kbps", "targetQuality": "standard"},
+    {"key": "ogg160", "label": "Spotify 160 kbps", "targetQuality": "higher"},
+    {"key": "ogg320", "label": "Spotify 320 kbps", "targetQuality": "exhigh"},
+]
+
+
+def build_manifest(platform: str, abi: str | None, version: str, repo: str) -> dict:
+    if platform == "android":
+        if not abi:
+            raise SystemExit("Android packaging requires --abi (one ABI per zip)")
+        entry = f"lib/{abi}/{ENTRY['android']}"
+        abis = [abi]
+        update_name = f"version-android-{abi}.json"
+    else:
+        entry = ENTRY[platform]
+        abis = DEFAULT_ABI[platform]
+        update_name = f"version-{platform}.json"
     return {
         "id": "cp.provider.spotify",
         "name": "Spotify (librespot)",
         "version": version,
-        "type": "jni",
-        "entryPoint": ENTRY[platform],
-        "supportedAbis": DEFAULT_ABI[platform],
-        "apiMap": API_MAP,
-        # 账户页登录渠道：设备码流程映射到宿主 QR 通道（扫码打开 spotify.com/pair）
-        "loginMethods": ["qr"],
-        "updateUrl": f"https://github.com/{repo}/releases/latest/download/version-{platform}.json",
+        "type": "native",
+        "contract": "kmp-sdk-v1",
+        "entryPoint": entry,
+        "supportedAbis": abis,
+        "capabilities": CAPABILITIES,
+        "settingsSchema": SETTINGS_SCHEMA,
+        "qualityOptions": QUALITY_OPTIONS,
+        "minHostApiVersion": 1,
+        "updateUrl": f"https://github.com/{repo}/releases/latest/download/{update_name}",
     }
 
 
@@ -66,40 +122,49 @@ def zip_staging(stage: Path, manifest: dict, out: Path) -> Path:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--platform", required=True, choices=list(ENTRY))
+    ap.add_argument("--abi", default=None, help="Android ABI; one ABI per package")
     ap.add_argument("--version", required=True)
     ap.add_argument("--stage", required=True, type=Path)
     ap.add_argument("--out", required=True, type=Path)
-    ap.add_argument("--repo", default="librespot-org/librespot", help="owner/repo 用于 updateUrl")
+    ap.add_argument("--repo", default=DEFAULT_REPO, help="owner/repo 用于 updateUrl")
     args = ap.parse_args()
 
     stage: Path = args.stage
     if not stage.is_dir():
         raise SystemExit(f"staging dir not found: {stage}")
+    if args.platform == "android":
+        if args.abi not in ANDROID_ABIS:
+            raise SystemExit(
+                f"Android packaging requires --abi one of {sorted(ANDROID_ABIS)}"
+            )
+    elif args.abi:
+        raise SystemExit("--abi is only valid with --platform android")
 
-    manifest = build_manifest(args.platform, args.version, args.repo)
+    manifest = build_manifest(args.platform, args.abi, args.version, args.repo)
 
     # 校验产物确实存在
     if args.platform == "android":
-        abis = [d.name for d in (stage / "lib").glob("*") if (d / manifest["entryPoint"]).is_file()] if (stage / "lib").is_dir() else []
-        if not abis:
-            raise SystemExit(f"no {manifest['entryPoint']} under {stage}/lib/<abi>/")
-        manifest["supportedAbis"] = abis
+        entry = stage / manifest["entryPoint"]
+        if not entry.is_file():
+            raise SystemExit(f"missing native lib: {entry}")
     else:
         entry = stage / manifest["entryPoint"]
         if not entry.is_file():
             raise SystemExit(f"missing native lib: {entry}")
 
-    out_zip = zip_staging(stage, manifest, args.out / f"cp-spotify-module-{args.platform}-{args.version}.zip")
+    suffix = f"-{args.abi}" if args.abi else ""
+    out_zip = zip_staging(
+        stage,
+        manifest,
+        args.out / f"cp-spotify-module-{args.platform}{suffix}-{args.version}.zip",
+    )
 
     version_json = {
         "version": args.version,
-        "downloadUrl": manifest["updateUrl"].replace(
-            f"version-{args.platform}.json",
-            out_zip.name,
-        ),
+        "downloadUrl": f"{manifest['updateUrl'].rsplit('/', 1)[0]}/{out_zip.name}",
         "changelog": f"cp-spotify-module {args.version}",
     }
-    vj = args.out / f"version-{args.platform}.json"
+    vj = args.out / manifest["updateUrl"].rsplit("/", 1)[-1]
     vj.write_text(json.dumps(version_json, indent=2), encoding="utf-8")
 
     print(f"packed {out_zip}")

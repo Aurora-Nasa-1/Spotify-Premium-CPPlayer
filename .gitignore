@@ -8,6 +8,8 @@ spotify_appkey.key
 .cache
 *.save
 *.*~
+__pycache__/
+*.pyc
 
 # WorkBuddy workspace data
 .workbuddy/

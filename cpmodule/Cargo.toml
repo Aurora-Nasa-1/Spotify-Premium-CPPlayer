@@ -1,11 +1,11 @@
 [package]
 name = "cp-spotify-module"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "CPPlayer 音源模块：librespot 封装（JNI Provider，本地 WAV 流）"
+description = "CPPlayer KMP SDK v1 native provider: librespot playback over a loopback WAV stream"
 publish = false
 
 [lib]
@@ -13,19 +13,12 @@ name = "cp_spotify"
 path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
-[[bin]]
-name = "cp-spotify-server"
-path = "src/bin/server.rs"
-required-features = ["server"]
-
 [features]
-default = []
+default = ["jni"]
 # JNI 导出（Android / Desktop 通用）
 jni = ["dep:jni"]
 # Android 变体（预留：与 jni 相同，后续挂 android logger）
 jni-android = ["jni"]
-# 独立调试服务（bin/server.rs）
-server = []
 
 [dependencies]
 librespot-core = { path = "../core", default-features = false, features = [
@@ -37,11 +30,7 @@ librespot-playback = { path = "../playback", default-features = false, features 
 librespot-metadata = { path = "../metadata", default-features = false, features = [
     "rustls-tls-webpki-roots",
 ] }
-librespot-oauth = { path = "../oauth", default-features = false, features = [
-    "rustls-tls-webpki-roots",
-] }
-
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",
@@ -61,8 +50,9 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls-webpki-roots",
 ] }
 log = "0.4"
-env_logger = { version = "0.11", default-features = false }
 jni = { version = "0.21", optional = true }
+time = { version = "0.3", features = ["parsing", "formatting"] }
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"

@@ -17,6 +17,13 @@ After installation, you can run librespot from the CLI using a command such as `
 ## This fork
 As the origin by [plietar](https://github.com/plietar/) is no longer actively maintained, this organisation and repository have been set up so that the project may be maintained and upgraded in the future.
 
+## CPPlayer KMP module
+This fork also contains `cpmodule`, a CPPlayer KMP `kmp-sdk-v1` native provider
+that exports both the standard JNI session symbols and the C ABI v1 symbols.
+See [docs/cpplayer-sdk-provider.md](docs/cpplayer-sdk-provider.md) for the
+operation coverage, QR login, loopback WAV playback, packaging, and verification
+details.
+
 # Documentation
 Documentation is currently a work in progress, contributions are welcome!
 

@@ -5,7 +5,13 @@ set -e
 cd "$(dirname "$0")/.."   # cpmodule/
 
 TARGET="${1:-}"
-REPO="${2:-librespot-org/librespot}"
+REPO="${2:-Aurora-Nasa-1/Spotify-Premium-CPPlayer}"
+PYTHON="${PYTHON:-python3}"
+
+if ! command -v "$PYTHON" &> /dev/null; then
+    echo "Error: $PYTHON not found. Set PYTHON to a Python 3 executable." >&2
+    exit 1
+fi
 
 case "$(uname -s)" in
     Darwin) DEFAULT_TARGET="aarch64-apple-darwin"; PLATFORM="macos"; ENTRY="libcp_spotify.dylib" ;;
@@ -25,6 +31,6 @@ mkdir -p "$STAGE"
 # workspace 成员共享仓库根 target/，产物不在 cpmodule/target/
 cp "../target/$TARGET/release/$ENTRY" "$STAGE/"
 
-python3 scripts/pack_module.py --platform "$PLATFORM" --version "$VERSION" \
+"$PYTHON" scripts/pack_module.py --platform "$PLATFORM" --version "$VERSION" \
     --stage "$STAGE" --repo "$REPO" --out ./target/cp_out
 echo "Done: ./target/cp_out/"
