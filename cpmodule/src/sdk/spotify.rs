@@ -229,6 +229,7 @@ impl Settings {
 struct PendingLogin {
     device_code: String,
     expires_at_ms: i64,
+    credential: Option<StoredCredential>,
 }
 
 static PENDING_LOGINS: OnceLock<Mutex<HashMap<String, PendingLogin>>> = OnceLock::new();
@@ -598,6 +599,12 @@ impl SpotifySession {
             }
         }
         let token = self.access_token().await?;
+        let session = self.connect_session(token).await?;
+        *self.session.lock().await = Some(session.clone());
+        Ok(session)
+    }
+
+    async fn connect_session(&self, token: String) -> Result<Session, ProviderError> {
         let mut config = SessionConfig::default();
         config.client_id = DEVICE_CLIENT_ID.to_string();
         if let Some(proxy) = self
@@ -616,7 +623,6 @@ impl SpotifySession {
                 log::debug!("Spotify session connect failed: {error}");
                 ProviderError::auth("Spotify session connection failed")
             })?;
-        *self.session.lock().await = Some(session.clone());
         Ok(session)
     }
 
@@ -690,76 +696,31 @@ impl SpotifySession {
     }
 
     pub async fn current_account(&self) -> Result<AccountSession, ProviderError> {
-        let Some(credential) = self.credential() else {
+        let Some(mut credential) = self.credential() else {
             return Ok(AccountSession::default());
         };
-        let mut account = AccountSession {
+        if credential.account_id().is_none() {
+            self.access_token().await?;
+            // access_token may have refreshed the stored credential.
+            credential = self
+                .credential()
+                .ok_or_else(|| ProviderError::auth("Not logged in"))?;
+            self.resolve_account_identity(&mut credential).await?;
+            self.set_credential(Some(credential.clone()));
+        }
+        let user_id = credential.account_id().map(str::to_owned);
+        Ok(AccountSession {
             loggedIn: true,
-            userId: credential
-                .user_id
-                .clone()
-                .or_else(|| credential.username.clone()),
+            userId: user_id.clone(),
             nickname: credential
                 .display_name
-                .clone()
-                .or_else(|| credential.username.clone()),
-            avatarUrl: credential.avatar_url.clone(),
-        };
-        let has_user_id = !account
-            .userId
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty();
-        if !has_user_id || credential.nickname_missing() {
-            match self.web_get("me", &[]).await {
-                Ok(me) => {
-                    account.userId = me
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .filter(|s| !s.is_empty())
-                        .or(account.userId);
-                    account.nickname = me
-                        .get("display_name")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or(account.nickname);
-                    account.avatarUrl = me
-                        .get("images")
-                        .and_then(Value::as_array)
-                        .and_then(|items| items.first())
-                        .and_then(|v| v.get("url"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or(account.avatarUrl);
-                }
-                // A cached user ID is enough to answer the session query. Only
-                // fail when the profile was required to obtain that identity.
-                Err(error) if has_user_id => {
-                    log::debug!("Spotify profile refresh skipped: {}", error.message);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        if account
-            .userId
-            .as_deref()
-            .map(|value| value.trim().is_empty())
-            .unwrap_or(true)
-        {
-            return Err(ProviderError::auth(
-                "Spotify account identity is unavailable",
-            ));
-        }
-        if credential.user_id.is_none() || credential.nickname_missing() {
-            let mut updated = credential;
-            updated.user_id = account.userId.clone();
-            updated.display_name = account.nickname.clone();
-            updated.avatar_url = account.avatarUrl.clone();
-            self.set_credential(Some(updated));
-        }
-        Ok(account)
+                .filter(|name| !is_blank(name))
+                .map(|name| cap_text(&name, 2048))
+                .or(user_id),
+            avatarUrl: credential
+                .avatar_url
+                .filter(|value| valid_avatar_url(value)),
+        })
     }
 
     pub async fn authenticate(
@@ -855,6 +816,7 @@ impl SpotifySession {
             .max(1);
         let pending = PendingLogin {
             device_code: device_code.to_string(),
+            credential: None,
             expires_at_ms: now_epoch_ms().saturating_add((expires_in as i64) * 1000),
         };
         let now = now_epoch_ms();
@@ -898,6 +860,9 @@ impl SpotifySession {
                 "Device code expired; request a new QR code",
             ));
         }
+        if let Some(credential) = pending.credential {
+            return Ok(self.finish_qr_login(key, credential).await);
+        }
         let response = self
             .http
             .post(TOKEN_URL)
@@ -930,7 +895,7 @@ impl SpotifySession {
                 .get("expires_in")
                 .and_then(Value::as_u64)
                 .unwrap_or(3600);
-            let mut credential = StoredCredential {
+            let credential = StoredCredential {
                 v: 1,
                 access_token: access_token.to_string(),
                 refresh_token: refresh_token.to_string(),
@@ -940,44 +905,16 @@ impl SpotifySession {
                 display_name: None,
                 avatar_url: None,
             };
-            self.set_credential(Some(credential.clone()));
-            // The host persists this cookie and rebuilds sessions from it. Fill
-            // in the public profile now so later sessions do not each need a
-            // separate /me request just to display the account.
-            if let Ok(me) = self.web_get("me", &[]).await {
-                credential.user_id = me
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .filter(|value| !value.is_empty());
-                credential.display_name = me
-                    .get("display_name")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .filter(|value| !value.is_empty());
-                credential.avatar_url = me
-                    .get("images")
-                    .and_then(Value::as_array)
-                    .and_then(|items| items.first())
-                    .and_then(|value| value.get("url"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                self.set_credential(Some(credential.clone()));
-            }
-            let encoded = credential.encode();
-            pending_logins()
+            // The device code is consumed. Keep the exchanged credential so a
+            // cancelled verification can resume without exchanging it again.
+            if let Some(flow) = pending_logins()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&key);
-            return Ok(AuthActionResult {
-                success: true,
-                code: Some(803),
-                status: Some(803),
-                key: Some(key),
-                cookie: Some(encoded),
-                message: Some("Spotify authorization complete".to_string()),
-                ..Default::default()
-            });
+                .get_mut(&key)
+            {
+                flow.credential = Some(credential.clone());
+            }
+            return Ok(self.finish_qr_login(key, credential).await);
         }
         let error = body
             .get("error")
@@ -1021,8 +958,84 @@ impl SpotifySession {
         }
     }
 
+    async fn finish_qr_login(
+        &self,
+        key: String,
+        mut credential: StoredCredential,
+    ) -> AuthActionResult {
+        let identity = self.resolve_account_identity(&mut credential).await;
+        pending_logins()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+        if let Err(error) = identity {
+            log::warn!("{}", error.message);
+            return pending_result(422, &error.message);
+        }
+        AuthActionResult {
+            success: true,
+            code: Some(803),
+            status: Some(803),
+            key: Some(key),
+            cookie: Some(credential.encode()),
+            message: Some("Spotify authorization complete".to_string()),
+            ..Default::default()
+        }
+    }
+
+    async fn resolve_account_identity(
+        &self,
+        credential: &mut StoredCredential,
+    ) -> Result<(), ProviderError> {
+        let token = &credential.access_token;
+        let web_error = match tokio::time::timeout(
+            Duration::from_secs(4),
+            self.web_get_with_token("me", &[], token),
+        )
+        .await
+        {
+            Ok(Ok(profile)) => {
+                apply_account_profile(credential, &profile);
+                if credential.user_id.is_some() {
+                    return Ok(());
+                }
+                "Spotify profile omitted a valid account ID".to_owned()
+            }
+            Ok(Err(error)) => format!("Spotify profile request failed: {}", error.message),
+            Err(_) => "Spotify profile request timed out".to_owned(),
+        };
+
+        // Authenticate the new token directly. The playback session may still
+        // belong to the previous account.
+        if let Ok(Ok(session)) = tokio::time::timeout(
+            Duration::from_secs(6),
+            self.connect_session(credential.access_token.clone()),
+        )
+        .await
+        {
+            let username = session.username();
+            session.shutdown();
+            if username != "UNKNOWN" && valid_account_id(&username) {
+                credential.user_id = Some(username);
+                return Ok(());
+            }
+        }
+        Err(ProviderError::auth(format!(
+            "{web_error}; Spotify session could not confirm the account identity"
+        )))
+    }
+
     async fn web_get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, ProviderError> {
         let token = self.access_token().await?;
+        self.web_get_with_token(path, query, &token).await
+    }
+
+    async fn web_get_with_token(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        token: &str,
+    ) -> Result<Value, ProviderError> {
         let url = format!("{WEB_API}/{path}");
         let response = self
             .http
@@ -1033,10 +1046,9 @@ impl SpotifySession {
             .await
             .map_err(|e| transport_error("Spotify Web API", e))?;
         let status = response.status();
-        let body = response
-            .json::<Value>()
-            .await
-            .map_err(|e| ProviderError::invalid(format!("Spotify Web API response: {e}")))?;
+        let body = response.json::<Value>().await.map_err(|e| {
+            ProviderError::invalid(format!("Spotify Web API response (HTTP {status}): {e}"))
+        })?;
         if status.is_success() {
             return Ok(body);
         }
@@ -1045,12 +1057,13 @@ impl SpotifySession {
             .and_then(|e| e.get("message").or_else(|| e.get("status")).or(Some(e)))
             .and_then(Value::as_str)
             .unwrap_or("Spotify Web API request failed");
+        let reason = format!("HTTP {status}: {}", safe_upstream_message(reason));
         let category = match status.as_u16() {
-            401 => ProviderError::auth(safe_upstream_message(reason)),
-            404 => ProviderError::not_found(safe_upstream_message(reason)),
-            429 => ProviderError::new("RateLimit", safe_upstream_message(reason)),
-            s if s >= 500 => ProviderError::network(safe_upstream_message(reason)),
-            _ => ProviderError::invalid(safe_upstream_message(reason)),
+            401 => ProviderError::auth(reason),
+            404 => ProviderError::not_found(reason),
+            429 => ProviderError::new("RateLimit", reason),
+            s if s >= 500 => ProviderError::network(reason),
+            _ => ProviderError::invalid(reason),
         };
         Err(category)
     }
@@ -1517,9 +1530,53 @@ impl SpotifySession {
 }
 
 impl StoredCredential {
-    fn nickname_missing(&self) -> bool {
-        self.display_name.as_deref().map(is_blank).unwrap_or(true)
+    fn account_id(&self) -> Option<&str> {
+        self.user_id
+            .as_deref()
+            .filter(|id| valid_account_id(id))
+            .or_else(|| {
+                self.username
+                    .as_deref()
+                    .filter(|id| *id != "UNKNOWN" && valid_account_id(id))
+            })
     }
+}
+
+fn apply_account_profile(credential: &mut StoredCredential, profile: &Value) {
+    credential.user_id = profile
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| valid_account_id(id))
+        .map(str::to_owned);
+    credential.display_name = profile
+        .get("display_name")
+        .and_then(Value::as_str)
+        .filter(|name| !is_blank(name))
+        .map(|name| cap_text(name, 2048));
+    credential.avatar_url = profile
+        .get("images")
+        .and_then(Value::as_array)
+        .and_then(|images| images.first())
+        .and_then(|image| image.get("url"))
+        .and_then(Value::as_str)
+        .filter(|value| valid_avatar_url(value))
+        .map(str::to_owned);
+}
+
+fn valid_avatar_url(value: &str) -> bool {
+    value.encode_utf16().count() <= 16_384
+        && !value.chars().any(|ch| ch < ' ')
+        && url::Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
+
+fn valid_account_id(id: &str) -> bool {
+    !is_blank(id)
+        && id.encode_utf16().count() <= 1024
+        && !id.chars().any(|ch| ch.is_ascii_control())
 }
 
 fn is_blank(value: &str) -> bool {

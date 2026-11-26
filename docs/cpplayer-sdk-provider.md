@@ -42,15 +42,17 @@ Spotify Web API 不支持用设备码客户端做邮箱/密码登录，因此 Pr
 |---|---|
 | `qr.key` | 生成随机流程 key |
 | `qr.create` | 调用 Spotify Device Authorization，返回 `verification_uri_complete`，宿主渲染二维码 |
-| `qr.check` | 轮询 token 端点；成功时返回 `cookie`（JSON 凭据）与 `status = 803` |
+| `qr.check` | 轮询 token 端点；确认账号 ID 后返回 `cookie`（JSON 凭据）与 `status = 803`；无法确认身份时返回 `status = 422` 和失败原因 |
 | `logout` | 清除当前会话凭据 |
 
 `cookie` 是 `StoredCredential` 的 JSON：access token、refresh token、过期时间与
-可选用户资料。宿主保存后在重建会话时通过 `credential` 传回；Provider 不把
-登录态放在模块级变量里。
+已确认的账号 ID、可选用户资料。宿主保存后在重建会话时通过 `credential` 传回，
+`accounts.session` 可直接用账号 ID 完成校验。若 Web API 无法确认身份，插件会
+尝试从用同一 token 建立的 Spotify 会话获取 canonical username。
 
-QR 中途态（device code）放在进程级表里，因为宿主会为同一 `ProviderContext`
-按需开多个池化会话；`qr.create` 与 `qr.check` 可能落在不同会话。
+QR 中途态（device code 及等待身份确认的临时凭据）放在进程级表里，因为宿主会为
+同一 `ProviderContext` 按需开多个池化会话；`qr.create` 与 `qr.check` 可能落在
+不同会话。
 
 `NativeWireCodec` 为兼容 v1，把 `countryCode` 合并进 `auth` 的 `extraJson`，
 不发送独立的第 13 个字段。Provider 从 `extraJson.countryCode` 读取。

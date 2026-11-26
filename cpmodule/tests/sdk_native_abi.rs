@@ -25,6 +25,10 @@ fn invoke(handle: i64, operation: i32, request: &[u8]) -> Vec<u8> {
 }
 
 fn create_session() -> i64 {
+    create_session_with_credential(None)
+}
+
+fn create_session_with_credential(credential: Option<&CStr>) -> i64 {
     let provider = CString::new("cp.provider.spotify").unwrap();
     let account = CString::new("contract-test").unwrap();
     let mut error = [0i8; 512];
@@ -32,7 +36,7 @@ fn create_session() -> i64 {
         cpp_create(
             provider.as_ptr(),
             account.as_ptr(),
-            std::ptr::null(),
+            credential.map_or(std::ptr::null(), CStr::as_ptr),
             std::ptr::null(),
             error.as_mut_ptr(),
             error.len() as i32,
@@ -45,6 +49,35 @@ fn create_session() -> i64 {
         unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
     );
     handle
+}
+
+#[test]
+fn restored_qr_credential_exposes_account_without_profile_request() {
+    // A QR login can confirm the canonical ID even when /me is unavailable.
+    // Deliberately use an expired test token and omit the optional display name.
+    let credential =
+        CString::new(r#"{"v":1,"accessToken":"test","expiresAt":1,"userId":"spotify-user"}"#)
+            .unwrap();
+    let handle = create_session_with_credential(Some(credential.as_c_str()));
+    let response = invoke(
+        handle,
+        cp_spotify::sdk::operations::tags::GETCURRENTACCOUNT,
+        &[0; 4],
+    );
+    unsafe { cpp_close(handle) };
+    assert_eq!(response.first(), Some(&0));
+    let mut reader = WireReader::new(&response[1..]).unwrap();
+    assert!(reader.bool().unwrap());
+    assert_eq!(
+        reader.optional(|r| r.string()).unwrap().as_deref(),
+        Some("spotify-user")
+    );
+    assert_eq!(
+        reader.optional(|r| r.string()).unwrap().as_deref(),
+        Some("spotify-user")
+    );
+    assert_eq!(reader.optional(|r| r.string()).unwrap(), None);
+    reader.finish().unwrap();
 }
 
 #[test]
