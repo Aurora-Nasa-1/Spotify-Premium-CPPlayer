@@ -28,6 +28,9 @@ Wire DTO 操作进入本库。
 | 11..14 | 歌单搜索 / 详情 / 曲目 / 当前用户歌单 | `playlists.*` |
 | 15 / 16 | 专辑搜索 / 详情 | `albums.*` |
 | 17..20 | 艺人搜索 / 详情 / 热门曲目 / 专辑 | `artists.*` |
+| 21 / 52 / 53 | 推荐曲目 / 私人 FM / 相似歌曲 | `recommendations.songs` / `personalFm` / `similarSongs` |
+| 32 / 34 / 37 / 38 / 166 | 用户资料 / 关注艺人 / 喜欢列表（含分页）/ 收藏专辑 | `accounts.profile` / `follows` / `likes` / `likes.page` / `albums` |
+| 116 | 相似艺人 | `artists.similar` |
 | 59 | getCurrentAccount | `accounts.session` |
 | 60 | authenticate | `auth.actions` |
 
@@ -87,6 +90,8 @@ http://127.0.0.1:{port}/stream/{trackId}?quality={ogg96|ogg160|ogg320}
 | 设置 | 默认 | 说明 |
 |---|---|---|
 | `proxy` | 空 | Spotify Web API 与 librespot 会话使用的 HTTP(S) 代理 |
+| `web_client_id` | 空 | 可选：自建 Spotify Developer App Client ID（配合 `web_client_secret` 用于公开搜索，避开公共 Client ID 429 限流） |
+| `web_client_secret` | 空 | 可选：自建 Spotify Developer App Client Secret |
 | `stream_port` | `0` | 0 为临时端口；固定端口仅适合单会话 |
 
 | 业务 key | 宿主档位 | Spotify |

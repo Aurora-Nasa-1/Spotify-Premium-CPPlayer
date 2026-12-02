@@ -30,6 +30,8 @@ librespot-playback = { path = "../playback", default-features = false, features 
 librespot-metadata = { path = "../metadata", default-features = false, features = [
     "rustls-tls-webpki-roots",
 ] }
+librespot-protocol = { path = "../protocol" }
+protobuf = "3.7"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 tokio = { version = "1", features = [
     "rt-multi-thread",

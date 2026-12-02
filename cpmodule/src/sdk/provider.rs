@@ -270,6 +270,80 @@ async fn dispatch(
             let page = session.get_artist_albums(request).await?;
             encode(page)
         }
+        tags::GETRECOMMENDEDSONGS => {
+            let request = super::models::RecommendationsRequest::read(&mut reader)
+                .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+            if !(1..=500).contains(&request.limit) || request.mode.len() > 256 {
+                return Err(ProviderError::invalid("Invalid recommendations arguments"));
+            }
+            reader
+                .finish()
+                .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+            let page = session.get_recommended_songs(request).await?;
+            encode(page)
+        }
+        tags::GETUSERPROFILE => {
+            let request = super::models::UserRequest::read(&mut reader)
+                .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+            validate_id(&request.id)?;
+            reader
+                .finish()
+                .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+            let profile = session.get_user_profile(&request.id).await?;
+            encode(profile)
+        }
+        tags::GETUSERFOLLOWS => {
+            let request = read_user_list(&mut reader)?;
+            let page = session.get_user_follows(request).await?;
+            encode(page)
+        }
+        tags::GETLIKELIST => {
+            let request = super::models::UserRequest::read(&mut reader)
+                .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+            validate_id(&request.id)?;
+            reader
+                .finish()
+                .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+            let ids = session.get_like_list(&request.id).await?;
+            encode(ids)
+        }
+        tags::GETUSERALBUMS => {
+            let request = read_user_list(&mut reader)?;
+            let page = session.get_user_albums(request).await?;
+            encode(page)
+        }
+        tags::GETPERSONALFM => {
+            let _ = super::models::Bytes::read(&mut reader)
+                .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+            reader
+                .finish()
+                .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+            let page = session.get_personal_fm().await?;
+            encode(page)
+        }
+        tags::GETSIMILARSONGS => {
+            let request = super::models::SimilarSongsRequest::read(&mut reader)
+                .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+            validate_id(&request.id)?;
+            if !(1..=500).contains(&request.limit) {
+                return Err(ProviderError::invalid("Invalid similar-songs limit"));
+            }
+            reader
+                .finish()
+                .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+            let page = session.get_similar_songs(request).await?;
+            encode(page)
+        }
+        tags::GETSIMILARARTISTS => {
+            let request = read_id(&mut reader)?;
+            let page = session.get_similar_artists(&request.id).await?;
+            encode(page)
+        }
+        tags::GETLIKELISTPAGE => {
+            let request = read_paged(&mut reader)?;
+            let page = session.get_like_list_page(request).await?;
+            encode(page)
+        }
         tags::GETCURRENTACCOUNT => {
             let _ = super::models::Bytes::read(&mut reader)
                 .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
@@ -342,6 +416,9 @@ wire_write!(
     super::models::AlbumDetails,
     super::models::CatalogArtist,
     super::models::ArtistPage,
+    super::models::UserProfile,
+    super::models::IdList,
+    super::models::IdPage,
     super::models::AccountSession,
     super::models::AuthActionResult,
 );
@@ -358,6 +435,19 @@ fn read_id(reader: &mut WireReader) -> Result<super::models::IdRequest, Provider
 
 fn read_paged(reader: &mut WireReader) -> Result<super::models::PagedIdRequest, ProviderError> {
     let request = super::models::PagedIdRequest::read(reader)
+        .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+    validate_id(&request.id)?;
+    if !(1..=500).contains(&request.limit) || request.offset < 0 {
+        return Err(ProviderError::invalid("Invalid paging arguments"));
+    }
+    reader
+        .finish()
+        .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
+    Ok(request)
+}
+
+fn read_user_list(reader: &mut WireReader) -> Result<super::models::UserListRequest, ProviderError> {
+    let request = super::models::UserListRequest::read(reader)
         .map_err(|e| ProviderError::invalid(format!("Wire decoding error: {e}")))?;
     validate_id(&request.id)?;
     if !(1..=500).contains(&request.limit) || request.offset < 0 {

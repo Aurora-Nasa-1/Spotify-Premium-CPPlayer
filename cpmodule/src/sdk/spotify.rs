@@ -30,7 +30,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 
+use super::cache::{
+    DEFAULT_COOLDOWN_SECS, InflightRole, SHORT_RETRY_MAX_SECS, SharedCache, parse_retry_after_secs,
+};
 use super::models::*;
+use super::spclient_catalog;
 use crate::stream::{
     StreamSink, TrackStream, pcm_offset_for_ms, pcm_position_ms, stream_total_bytes,
 };
@@ -180,6 +184,8 @@ fn now_epoch_ms() -> i64 {
 pub struct Settings {
     pub stream_port: u16,
     pub proxy: Option<String>,
+    pub web_client_id: Option<String>,
+    pub web_client_secret: Option<String>,
 }
 
 impl Settings {
@@ -187,6 +193,8 @@ impl Settings {
         let mut settings = Self {
             stream_port: 0,
             proxy: None,
+            web_client_id: None,
+            web_client_secret: None,
         };
         let Some(value) = raw.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
             return settings;
@@ -221,7 +229,31 @@ impl Settings {
                     None
                 }
             });
+        settings.web_client_id = value
+            .get("web_client_id")
+            .or_else(|| value.get("webClientId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        settings.web_client_secret = value
+            .get("web_client_secret")
+            .or_else(|| value.get("webClientSecret"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         settings
+    }
+
+    pub fn custom_web_app(&self) -> Option<(&str, &str)> {
+        match (
+            self.web_client_id.as_deref(),
+            self.web_client_secret.as_deref(),
+        ) {
+            (Some(id), Some(secret)) => Some((id, secret)),
+            _ => None,
+        }
     }
 }
 
@@ -450,6 +482,7 @@ pub struct SpotifySession {
     pub account_id: String,
     settings: Settings,
     credential: Mutex<Option<StoredCredential>>,
+    custom_app_token: AsyncMutex<Option<TokenResponse>>,
     runtime: tokio::runtime::Runtime,
     http: reqwest::Client,
     session: AsyncMutex<Option<Session>>,
@@ -502,6 +535,7 @@ impl SpotifySession {
                 account_id,
                 settings,
                 credential: Mutex::new(credential),
+                custom_app_token: AsyncMutex::new(None),
                 runtime,
                 http,
                 session: AsyncMutex::new(None),
@@ -1014,20 +1048,242 @@ impl SpotifySession {
         .await
         {
             let username = session.username();
-            session.shutdown();
             if username != "UNKNOWN" && valid_account_id(&username) {
-                credential.user_id = Some(username);
+                credential.user_id = Some(username.clone());
+                if let Ok(Ok(profile)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    spclient_catalog::fetch_user_profile(&session, &username),
+                )
+                .await
+                {
+                    if !is_blank(&profile.nickname) {
+                        credential.display_name = Some(profile.nickname);
+                    }
+                    if let Some(avatar) = profile.avatarUrl.filter(|u| valid_avatar_url(u)) {
+                        credential.avatar_url = Some(avatar);
+                    }
+                }
+                session.shutdown();
                 return Ok(());
             }
+            session.shutdown();
         }
         Err(ProviderError::auth(format!(
             "{web_error}; Spotify session could not confirm the account identity"
         )))
     }
 
+    async fn custom_app_access_token(&self) -> Result<Option<String>, ProviderError> {
+        let Some((client_id, client_secret)) = self.settings.custom_web_app() else {
+            return Ok(None);
+        };
+        let mut guard = self.custom_app_token.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            let expired = existing.expires_at_epoch_ms > 0
+                && now_epoch_ms().saturating_add(60_000) >= existing.expires_at_epoch_ms;
+            if !expired && !existing.access_token.is_empty() {
+                return Ok(Some(existing.access_token.clone()));
+            }
+        }
+        let response = self
+            .http
+            .post(TOKEN_URL)
+            .basic_auth(client_id, Some(client_secret))
+            .form(&[("grant_type", "client_credentials")])
+            .send()
+            .await
+            .map_err(|e| transport_error("Spotify app token", e))?;
+        let status = response.status();
+        let body = response
+            .json::<Value>()
+            .await
+            .map_err(|e| ProviderError::invalid(format!("Spotify app token response: {e}")))?;
+        if !status.is_success() {
+            let reason = body
+                .get("error_description")
+                .or_else(|| body.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("custom Spotify web_client_id / web_client_secret rejected");
+            return Err(ProviderError::auth(safe_upstream_message(reason)));
+        }
+        let access_token = body
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ProviderError::invalid("Spotify app token omitted access_token"))?;
+        let expires_in = body
+            .get("expires_in")
+            .and_then(Value::as_u64)
+            .unwrap_or(3600);
+        let token = TokenResponse {
+            access_token: access_token.to_string(),
+            refresh_token: String::new(),
+            expires_at_epoch_ms: now_epoch_ms().saturating_add((expires_in as i64) * 1000),
+        };
+        let value = token.access_token.clone();
+        *guard = Some(token);
+        Ok(Some(value))
+    }
+
+    fn web_bucket(&self, using_custom_app: bool) -> String {
+        if using_custom_app {
+            if let Some(cid) = self.settings.web_client_id.as_deref() {
+                return format!("app:{cid}");
+            }
+        }
+        "shared_device_web_api".to_string()
+    }
+
     async fn web_get(&self, path: &str, query: &[(&str, String)]) -> Result<Value, ProviderError> {
-        let token = self.access_token().await?;
-        self.web_get_with_token(path, query, &token).await
+        self.web_get_cached(path, query, false).await
+    }
+
+    async fn web_get_public(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Value, ProviderError> {
+        self.web_get_cached(path, query, true).await
+    }
+
+    async fn web_get_cached(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        allow_custom_app: bool,
+    ) -> Result<Value, ProviderError> {
+        let custom_token = if allow_custom_app {
+            self.custom_app_access_token().await?
+        } else {
+            None
+        };
+        let using_custom_app = custom_token.is_some();
+        let bucket = self.web_bucket(using_custom_app);
+        let scope_key = if using_custom_app {
+            bucket.clone()
+        } else {
+            format!("user:{}", self.account_id)
+        };
+        let cache_key = build_web_cache_key(&scope_key, path, query);
+        let now = now_epoch_ms();
+
+        if let Some(cached) = SharedCache::global()
+            .web_json
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&cache_key, now)
+        {
+            return Ok(cached);
+        }
+
+        if let Some(remaining_secs) = SharedCache::global().check_cooldown(&bucket, now) {
+            return Err(ProviderError::new(
+                "RateLimit",
+                rate_limit_message(&bucket, remaining_secs, None),
+            ));
+        }
+
+        match SharedCache::global().acquire_inflight(&cache_key) {
+            InflightRole::Leader(guard) => {
+                let token = match custom_token {
+                    Some(token) => token,
+                    None => self.access_token().await?,
+                };
+                let result = self
+                    .web_get_with_retry(path, query, &token, &bucket)
+                    .await;
+                if let Ok(ref value) = result {
+                    let now = now_epoch_ms();
+                    SharedCache::global().clear_cooldown(&bucket);
+                    SharedCache::global()
+                        .web_json
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(cache_key, value.clone(), now);
+                }
+                guard.finish(result.clone());
+                result
+            }
+            InflightRole::Follower(mut rx) => loop {
+                if let Some(res) = rx.borrow().clone() {
+                    return res;
+                }
+                if rx.changed().await.is_err() {
+                    return Err(ProviderError::network(
+                        "Concurrent Spotify Web API request ended unexpectedly",
+                    ));
+                }
+            },
+        }
+    }
+
+    async fn web_get_with_retry(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        token: &str,
+        bucket: &str,
+    ) -> Result<Value, ProviderError> {
+        for attempt in 0..=1 {
+            let url = format!("{WEB_API}/{path}");
+            let response = self
+                .http
+                .get(url)
+                .query(query)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| transport_error("Spotify Web API", e))?;
+            let status = response.status();
+            let retry_after = parse_retry_after_secs(response.headers());
+            let body_text = response.text().await.map_err(|e| {
+                ProviderError::invalid(format!("Spotify Web API response (HTTP {status}): {e}"))
+            })?;
+            let body: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
+
+            if status.is_success() {
+                if body.is_null() {
+                    return Err(ProviderError::invalid(format!(
+                        "Spotify Web API returned non-JSON payload (HTTP {status})"
+                    )));
+                }
+                return Ok(body);
+            }
+
+            if status.as_u16() == 429 {
+                let api_reason = body
+                    .get("error")
+                    .and_then(|e| e.get("reason"))
+                    .and_then(Value::as_str);
+                if attempt == 0 {
+                    if let Some(secs) = retry_after.filter(|&s| s <= SHORT_RETRY_MAX_SECS) {
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
+                        continue;
+                    }
+                }
+                let cooldown = retry_after.unwrap_or(DEFAULT_COOLDOWN_SECS);
+                SharedCache::global().set_cooldown_secs(bucket, cooldown, now_epoch_ms());
+                return Err(ProviderError::new(
+                    "RateLimit",
+                    rate_limit_message(bucket, cooldown, api_reason),
+                ));
+            }
+
+            let reason = body
+                .get("error")
+                .and_then(|e| e.get("message").or_else(|| e.get("status")).or(Some(e)))
+                .and_then(Value::as_str)
+                .unwrap_or("Spotify Web API request failed");
+            let reason = format!("HTTP {status}: {}", safe_upstream_message(reason));
+            let category = match status.as_u16() {
+                401 => ProviderError::auth(reason),
+                404 => ProviderError::not_found(reason),
+                s if s >= 500 => ProviderError::network(reason),
+                _ => ProviderError::invalid(reason),
+            };
+            return Err(category);
+        }
+        Err(ProviderError::new("RateLimit", "Spotify Web API rate limited"))
     }
 
     async fn web_get_with_token(
@@ -1036,49 +1292,57 @@ impl SpotifySession {
         query: &[(&str, String)],
         token: &str,
     ) -> Result<Value, ProviderError> {
-        let url = format!("{WEB_API}/{path}");
-        let response = self
-            .http
-            .get(url)
-            .query(query)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|e| transport_error("Spotify Web API", e))?;
-        let status = response.status();
-        let body = response.json::<Value>().await.map_err(|e| {
-            ProviderError::invalid(format!("Spotify Web API response (HTTP {status}): {e}"))
-        })?;
-        if status.is_success() {
-            return Ok(body);
-        }
-        let reason = body
-            .get("error")
-            .and_then(|e| e.get("message").or_else(|| e.get("status")).or(Some(e)))
-            .and_then(Value::as_str)
-            .unwrap_or("Spotify Web API request failed");
-        let reason = format!("HTTP {status}: {}", safe_upstream_message(reason));
-        let category = match status.as_u16() {
-            401 => ProviderError::auth(reason),
-            404 => ProviderError::not_found(reason),
-            429 => ProviderError::new("RateLimit", reason),
-            s if s >= 500 => ProviderError::network(reason),
-            _ => ProviderError::invalid(reason),
+        let bucket = self.web_bucket(false);
+        self.web_get_with_retry(path, query, token, &bucket).await
+    }
+
+    async fn search_web_page(
+        &self,
+        keyword: &str,
+        search_type: &str,
+        limit: i32,
+        offset: i32,
+    ) -> Result<Value, ProviderError> {
+        let custom_app = self.settings.custom_web_app().is_some();
+        let initial_limit = if custom_app {
+            limit.clamp(1, 10)
+        } else {
+            spotify_limit(limit)
         };
-        Err(category)
+        let res = self
+            .web_get_public(
+                "search",
+                &[
+                    ("q", keyword.to_string()),
+                    ("type", search_type.to_string()),
+                    ("limit", initial_limit.to_string()),
+                    ("offset", offset.to_string()),
+                ],
+            )
+            .await;
+        // Spotify Development Mode apps (2026) reject search limits > 10 with HTTP 400.
+        if let Err(ref err) = res {
+            if initial_limit > 10 && err.category == "InvalidResponse" && err.message.contains("400")
+            {
+                return self
+                    .web_get_public(
+                        "search",
+                        &[
+                            ("q", keyword.to_string()),
+                            ("type", search_type.to_string()),
+                            ("limit", "10".to_string()),
+                            ("offset", offset.to_string()),
+                        ],
+                    )
+                    .await;
+            }
+        }
+        res
     }
 
     pub async fn search_tracks(&self, req: SearchRequest) -> Result<TrackPage, ProviderError> {
         let page = self
-            .web_get(
-                "search",
-                &[
-                    ("q", req.keyword),
-                    ("type", "track".to_string()),
-                    ("limit", spotify_limit(req.limit).to_string()),
-                    ("offset", req.offset.to_string()),
-                ],
-            )
+            .search_web_page(&req.keyword, "track", req.limit, req.offset)
             .await?;
         let tracks = page
             .get("tracks")
@@ -1086,7 +1350,18 @@ impl SpotifySession {
         let items = tracks
             .get("items")
             .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(web_track).collect::<Vec<Track>>())
+            .map(|items| {
+                let list: Vec<Track> = items.iter().filter_map(web_track).collect();
+                let now = now_epoch_ms();
+                let mut cache = SharedCache::global()
+                    .tracks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for t in &list {
+                    cache.insert(t.id.clone(), t.clone(), now);
+                }
+                list
+            })
             .unwrap_or_default();
         Ok(TrackPage {
             total: tracks.get("total").and_then(Value::as_i64),
@@ -1096,33 +1371,115 @@ impl SpotifySession {
     }
 
     pub async fn get_track(&self, id: &str) -> Result<Track, ProviderError> {
+        let now = now_epoch_ms();
+        if let Some(cached) = SharedCache::global()
+            .tracks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id, now)
+        {
+            return Ok(cached);
+        }
+
+        if let Ok(session) = self.ensure_session().await {
+            match spclient_catalog::fetch_single_track(&session, id).await {
+                Ok(track) => {
+                    SharedCache::global()
+                        .tracks
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(track.id.clone(), track.clone(), now_epoch_ms());
+                    return Ok(track);
+                }
+                Err(err) if err.category == "InvalidResponse" => return Err(err),
+                Err(err) => {
+                    log::debug!("SpClient get_track({id}) fallback to Web API: {}", err.message);
+                }
+            }
+        }
+
         let page = self
-            .web_get(&format!("tracks/{}", encode_path(id)), &[])
+            .web_get_public(&format!("tracks/{}", encode_path(id)), &[])
             .await?;
-        web_track(&page)
-            .ok_or_else(|| ProviderError::invalid("Spotify track payload is incomplete"))
+        let track = web_track(&page)
+            .ok_or_else(|| ProviderError::invalid("Spotify track payload is incomplete"))?;
+        SharedCache::global()
+            .tracks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(track.id.clone(), track.clone(), now_epoch_ms());
+        Ok(track)
     }
 
     pub async fn get_tracks(&self, ids: &[String]) -> Result<TrackBatch, ProviderError> {
         if ids.is_empty() {
             return Ok(TrackBatch::default());
         }
-        let mut found = HashMap::<String, Option<Track>>::new();
-        for chunk in ids.chunks(50) {
-            let joined = chunk.join(",");
-            let page = self.web_get("tracks", &[("ids", joined)]).await?;
-            if let Some(items) = page.get("tracks").and_then(Value::as_array) {
-                for (index, item) in items.iter().enumerate() {
-                    let Some(input_id) = chunk.get(index) else {
-                        continue;
-                    };
-                    found.insert(input_id.clone(), web_track(item));
+        let now = now_epoch_ms();
+        let mut found = HashMap::<String, Track>::new();
+        let mut missing = Vec::<String>::new();
+        {
+            let mut cache = SharedCache::global()
+                .tracks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in ids {
+                if let Some(track) = cache.get(id, now) {
+                    found.insert(id.clone(), track);
+                } else if !missing.contains(id) {
+                    missing.push(id.clone());
                 }
             }
         }
+
+        if !missing.is_empty() {
+            let mut spclient_ok = false;
+            if let Ok(session) = self.ensure_session().await {
+                if let Ok(batch) = spclient_catalog::fetch_tracks_batch(&session, &missing).await {
+                    spclient_ok = true;
+                    let now = now_epoch_ms();
+                    let mut cache = SharedCache::global()
+                        .tracks
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for (id, track) in batch {
+                        cache.insert(id.clone(), track.clone(), now);
+                        found.insert(id, track);
+                    }
+                }
+            }
+            let still_missing: Vec<String> = missing
+                .into_iter()
+                .filter(|id| !found.contains_key(id))
+                .collect();
+            if !still_missing.is_empty() && !spclient_ok {
+                for chunk in still_missing.chunks(50) {
+                    let joined = chunk.join(",");
+                    let page = self
+                        .web_get_public("tracks", &[("ids", joined)])
+                        .await?;
+                    if let Some(items) = page.get("tracks").and_then(Value::as_array) {
+                        let now = now_epoch_ms();
+                        let mut cache = SharedCache::global()
+                            .tracks
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        for (index, item) in items.iter().enumerate() {
+                            if let Some(input_id) = chunk.get(index) {
+                                if let Some(track) = web_track(item) {
+                                    cache.insert(input_id.clone(), track.clone(), now);
+                                    found.insert(input_id.clone(), track);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let items = ids
             .iter()
-            .map(|id| match found.get(id).cloned().flatten() {
+            .map(|id| match found.get(id).cloned() {
                 Some(track) => TrackOutcome {
                     id: id.clone(),
                     track: Some(track),
@@ -1265,20 +1622,84 @@ impl SpotifySession {
         Ok(port)
     }
 
+    async fn resolve_tracks_ordered(&self, ids: &[String]) -> Result<Vec<Track>, ProviderError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch = self.get_tracks(ids).await?;
+        Ok(batch
+            .items
+            .into_iter()
+            .filter_map(|outcome| outcome.track)
+            .collect())
+    }
+
+    async fn fetch_playlist_bundle(
+        &self,
+        id: &str,
+    ) -> Result<super::cache::CachedPlaylistBundle, ProviderError> {
+        let now = now_epoch_ms();
+        if let Some(cached) = SharedCache::global()
+            .playlists
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id, now)
+        {
+            return Ok(cached);
+        }
+        let session = self.ensure_session().await?;
+        let bundle = spclient_catalog::fetch_single_playlist(&session, id).await?;
+        SharedCache::global()
+            .playlists
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string(), bundle.clone(), now_epoch_ms());
+        Ok(bundle)
+    }
+
+    async fn fetch_artist_bundle(
+        &self,
+        id: &str,
+    ) -> Result<super::cache::CachedArtistBundle, ProviderError> {
+        let now = now_epoch_ms();
+        if let Some(cached) = SharedCache::global()
+            .artists
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id, now)
+        {
+            return Ok(cached);
+        }
+        let session = self.ensure_session().await?;
+        let bundle = spclient_catalog::fetch_single_artist(&session, id).await?;
+        SharedCache::global()
+            .artists
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string(), bundle.clone(), now_epoch_ms());
+        Ok(bundle)
+    }
+
+    async fn resolve_self_username(&self) -> Result<String, ProviderError> {
+        if let Some(cred) = self.credential() {
+            if let Some(id) = cred.account_id() {
+                return Ok(id.to_string());
+            }
+        }
+        let session = self.ensure_session().await?;
+        let username = session.username();
+        if username != "UNKNOWN" && valid_account_id(&username) {
+            return Ok(username);
+        }
+        Err(ProviderError::auth("Spotify account identity is unavailable"))
+    }
+
     pub async fn search_playlists(
         &self,
         req: SearchRequest,
     ) -> Result<PlaylistPage, ProviderError> {
         let page = self
-            .web_get(
-                "search",
-                &[
-                    ("q", req.keyword),
-                    ("type", "playlist".to_string()),
-                    ("limit", spotify_limit(req.limit).to_string()),
-                    ("offset", req.offset.to_string()),
-                ],
-            )
+            .search_web_page(&req.keyword, "playlist", req.limit, req.offset)
             .await?;
         let playlists = page
             .get("playlists")
@@ -1296,8 +1717,15 @@ impl SpotifySession {
     }
 
     pub async fn get_playlist(&self, id: &str) -> Result<Playlist, ProviderError> {
+        match self.fetch_playlist_bundle(id).await {
+            Ok(bundle) => return Ok(bundle.playlist),
+            Err(err) if err.category == "InvalidResponse" => return Err(err),
+            Err(err) => {
+                log::debug!("SpClient get_playlist({id}) fallback to Web API: {}", err.message);
+            }
+        }
         let page = self
-            .web_get(&format!("playlists/{}", encode_path(id)), &[])
+            .web_get_public(&format!("playlists/{}", encode_path(id)), &[])
             .await?;
         web_playlist(&page)
             .ok_or_else(|| ProviderError::invalid("Spotify playlist payload is incomplete"))
@@ -1307,8 +1735,27 @@ impl SpotifySession {
         &self,
         req: PagedIdRequest,
     ) -> Result<TrackPage, ProviderError> {
+        let offset = req.offset.max(0) as usize;
+        let limit = (req.limit.max(1) as usize).min(500);
+        if let Ok(bundle) = self.fetch_playlist_bundle(&req.id).await {
+            let total = bundle.track_ids.len();
+            let slice: Vec<String> = bundle
+                .track_ids
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect();
+            let items = self.resolve_tracks_ordered(&slice).await?;
+            return Ok(TrackPage {
+                total: i64::try_from(total).ok(),
+                hasMore: Some(offset.saturating_add(slice.len()) < total),
+                items,
+            });
+        }
+
         let page = self
-            .web_get(
+            .web_get_public(
                 &format!("playlists/{}/tracks", encode_path(&req.id)),
                 &[
                     ("limit", spotify_limit(req.limit).to_string()),
@@ -1339,6 +1786,20 @@ impl SpotifySession {
         &self,
         req: PagedIdRequest,
     ) -> Result<PlaylistPage, ProviderError> {
+        let offset = req.offset.max(0) as usize;
+        let limit = (req.limit.max(1) as usize).min(500);
+        if let Ok(session) = self.ensure_session().await {
+            if let Ok((items, total, has_more)) =
+                spclient_catalog::fetch_rootlist_playlists(&session, offset, limit).await
+            {
+                return Ok(PlaylistPage {
+                    total,
+                    hasMore: Some(has_more),
+                    items,
+                });
+            }
+        }
+
         let page = self
             .web_get(
                 "me/playlists",
@@ -1362,15 +1823,7 @@ impl SpotifySession {
 
     pub async fn search_albums(&self, req: SearchRequest) -> Result<AlbumPage, ProviderError> {
         let page = self
-            .web_get(
-                "search",
-                &[
-                    ("q", req.keyword),
-                    ("type", "album".to_string()),
-                    ("limit", spotify_limit(req.limit).to_string()),
-                    ("offset", req.offset.to_string()),
-                ],
-            )
+            .search_web_page(&req.keyword, "album", req.limit, req.offset)
             .await?;
         let albums = page
             .get("albums")
@@ -1388,8 +1841,55 @@ impl SpotifySession {
     }
 
     pub async fn get_album(&self, id: &str) -> Result<AlbumDetails, ProviderError> {
+        let now = now_epoch_ms();
+        if let Some(cached) = SharedCache::global()
+            .album_details
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(id, now)
+        {
+            return Ok(cached);
+        }
+
+        if let Ok(session) = self.ensure_session().await {
+            match spclient_catalog::fetch_single_album(&session, id).await {
+                Ok((album, mut track_ids)) => {
+                    track_ids.truncate(MAX_ALBUM_TRACKS);
+                    let tracks = self
+                        .resolve_tracks_ordered(&track_ids)
+                        .await?
+                        .into_iter()
+                        .map(|mut track| {
+                            if track.album.as_deref().map(is_blank).unwrap_or(true) {
+                                track.album = Some(album.title.clone());
+                            }
+                            if track.coverUrl.is_none() {
+                                track.coverUrl = album.coverUrl.clone();
+                            }
+                            track
+                        })
+                        .collect::<Vec<_>>();
+                    let album = Album {
+                        trackCount: i32::try_from(tracks.len()).ok(),
+                        ..album
+                    };
+                    let details = AlbumDetails { album, tracks };
+                    SharedCache::global()
+                        .album_details
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(id.to_string(), details.clone(), now_epoch_ms());
+                    return Ok(details);
+                }
+                Err(err) if err.category == "InvalidResponse" => return Err(err),
+                Err(err) => {
+                    log::debug!("SpClient get_album({id}) fallback to Web API: {}", err.message);
+                }
+            }
+        }
+
         let page = self
-            .web_get(&format!("albums/{}", encode_path(id)), &[])
+            .web_get_public(&format!("albums/{}", encode_path(id)), &[])
             .await?;
         let album = web_album(&page)
             .ok_or_else(|| ProviderError::invalid("Spotify album payload is incomplete"))?;
@@ -1397,7 +1897,7 @@ impl SpotifySession {
         let mut offset = 0usize;
         loop {
             let tracks_page = self
-                .web_get(
+                .web_get_public(
                     &format!("albums/{}/tracks", encode_path(id)),
                     &[
                         ("limit", SPOTIFY_PAGE_LIMIT.to_string()),
@@ -1440,20 +1940,18 @@ impl SpotifySession {
             trackCount: i32::try_from(tracks.len()).ok(),
             ..album
         };
-        Ok(AlbumDetails { album, tracks })
+        let details = AlbumDetails { album, tracks };
+        SharedCache::global()
+            .album_details
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string(), details.clone(), now_epoch_ms());
+        Ok(details)
     }
 
     pub async fn search_artists(&self, req: SearchRequest) -> Result<ArtistPage, ProviderError> {
         let page = self
-            .web_get(
-                "search",
-                &[
-                    ("q", req.keyword),
-                    ("type", "artist".to_string()),
-                    ("limit", spotify_limit(req.limit).to_string()),
-                    ("offset", req.offset.to_string()),
-                ],
-            )
+            .search_web_page(&req.keyword, "artist", req.limit, req.offset)
             .await?;
         let artists = page
             .get("artists")
@@ -1471,16 +1969,62 @@ impl SpotifySession {
     }
 
     pub async fn get_artist(&self, id: &str) -> Result<CatalogArtist, ProviderError> {
+        match self.fetch_artist_bundle(id).await {
+            Ok(bundle) => return Ok(bundle.artist),
+            Err(err) if err.category == "InvalidResponse" => return Err(err),
+            Err(err) => {
+                log::debug!("SpClient get_artist({id}) fallback to Web API: {}", err.message);
+            }
+        }
         let page = self
-            .web_get(&format!("artists/{}", encode_path(id)), &[])
+            .web_get_public(&format!("artists/{}", encode_path(id)), &[])
             .await?;
         web_catalog_artist(&page)
             .ok_or_else(|| ProviderError::invalid("Spotify artist payload is incomplete"))
     }
 
     pub async fn get_artist_tracks(&self, req: PagedIdRequest) -> Result<TrackPage, ProviderError> {
+        let offset = req.offset.max(0) as usize;
+        let limit = (req.limit.max(1) as usize).min(500);
+        if let Ok(bundle) = self.fetch_artist_bundle(&req.id).await {
+            let country = self
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .map(|s| s.country())
+                .unwrap_or_default();
+            let chosen = bundle
+                .top_tracks_by_country
+                .iter()
+                .find(|(c, tracks)| !country.is_empty() && c.eq_ignore_ascii_case(&country) && !tracks.is_empty())
+                .or_else(|| {
+                    bundle
+                        .top_tracks_by_country
+                        .iter()
+                        .find(|(c, tracks)| c.is_empty() && !tracks.is_empty())
+                })
+                .or_else(|| {
+                    bundle
+                        .top_tracks_by_country
+                        .iter()
+                        .max_by_key(|(_, tracks)| tracks.len())
+                })
+                .map(|(_, tracks)| tracks.as_slice())
+                .unwrap_or(&[]);
+            if !chosen.is_empty() {
+                let slice: Vec<String> = chosen.iter().skip(offset).take(limit).cloned().collect();
+                let items = self.resolve_tracks_ordered(&slice).await?;
+                return Ok(TrackPage {
+                    total: i64::try_from(chosen.len()).ok(),
+                    hasMore: Some(offset.saturating_add(slice.len()) < chosen.len()),
+                    items,
+                });
+            }
+        }
+
         let page = self
-            .web_get(
+            .web_get_public(
                 &format!("artists/{}/top-tracks", encode_path(&req.id)),
                 &[("market", "from_token".to_string())],
             )
@@ -1490,8 +2034,6 @@ impl SpotifySession {
             .and_then(Value::as_array)
             .map(|items| items.iter().filter_map(web_track).collect::<Vec<_>>())
             .unwrap_or_default();
-        let offset = req.offset.max(0) as usize;
-        let limit = req.limit.max(1) as usize;
         let items = all
             .iter()
             .skip(offset)
@@ -1506,8 +2048,27 @@ impl SpotifySession {
     }
 
     pub async fn get_artist_albums(&self, req: PagedIdRequest) -> Result<AlbumPage, ProviderError> {
+        let offset = req.offset.max(0) as usize;
+        let limit = (req.limit.max(1) as usize).min(500);
+        if let Ok(bundle) = self.fetch_artist_bundle(&req.id).await {
+            let total = bundle.album_ids.len();
+            let slice: Vec<String> = bundle
+                .album_ids
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect();
+            let items = self.resolve_albums_ordered(&slice).await?;
+            return Ok(AlbumPage {
+                total: i64::try_from(total).ok(),
+                hasMore: Some(offset.saturating_add(slice.len()) < total),
+                items,
+            });
+        }
+
         let page = self
-            .web_get(
+            .web_get_public(
                 &format!("artists/{}/albums", encode_path(&req.id)),
                 &[
                     ("limit", spotify_limit(req.limit).to_string()),
@@ -1526,6 +2087,440 @@ impl SpotifySession {
             hasMore: page.get("next").map(|v| !v.is_null()),
             items,
         })
+    }
+
+    async fn resolve_albums_ordered(&self, ids: &[String]) -> Result<Vec<Album>, ProviderError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_epoch_ms();
+        let mut found = HashMap::<String, Album>::new();
+        let mut missing = Vec::<String>::new();
+        {
+            let mut cache = SharedCache::global()
+                .albums
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in ids {
+                if let Some(album) = cache.get(id, now) {
+                    found.insert(id.clone(), album);
+                } else if !missing.contains(id) {
+                    missing.push(id.clone());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let session = self.ensure_session().await?;
+            let batch = spclient_catalog::fetch_albums_batch(&session, &missing).await?;
+            let now = now_epoch_ms();
+            let mut cache = SharedCache::global()
+                .albums
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (id, album) in batch {
+                cache.insert(id.clone(), album.clone(), now);
+                found.insert(id, album);
+            }
+        }
+        Ok(ids.iter().filter_map(|id| found.get(id).cloned()).collect())
+    }
+
+    pub async fn get_similar_artists(&self, id: &str) -> Result<ArtistPage, ProviderError> {
+        let bundle = self.fetch_artist_bundle(id).await?;
+        let related: Vec<String> = bundle.related_ids.iter().take(50).cloned().collect();
+        if related.is_empty() {
+            return Ok(ArtistPage {
+                total: Some(0),
+                hasMore: Some(false),
+                items: Vec::new(),
+            });
+        }
+        let now = now_epoch_ms();
+        let mut found = HashMap::<String, CatalogArtist>::new();
+        let mut missing = Vec::<String>::new();
+        {
+            let mut cache = SharedCache::global()
+                .artists
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for rel_id in &related {
+                if let Some(b) = cache.get(rel_id, now) {
+                    found.insert(rel_id.clone(), b.artist);
+                } else if !missing.contains(rel_id) {
+                    missing.push(rel_id.clone());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let session = self.ensure_session().await?;
+            if let Ok(batch) = spclient_catalog::fetch_artists_batch(&session, &missing).await {
+                let now = now_epoch_ms();
+                let mut cache = SharedCache::global()
+                    .artists
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for (rel_id, rel_bundle) in batch {
+                    found.insert(rel_id.clone(), rel_bundle.artist.clone());
+                    cache.insert(rel_id, rel_bundle, now);
+                }
+            }
+        }
+        let items: Vec<CatalogArtist> = related
+            .iter()
+            .filter_map(|rel_id| found.get(rel_id).cloned())
+            .collect();
+        Ok(ArtistPage {
+            total: i64::try_from(items.len()).ok(),
+            hasMore: Some(false),
+            items,
+        })
+    }
+
+    pub async fn get_user_profile(&self, id: &str) -> Result<UserProfile, ProviderError> {
+        let is_self = id.eq_ignore_ascii_case("self");
+        let target = if is_self {
+            self.resolve_self_username().await?
+        } else {
+            id.to_string()
+        };
+        if let Ok(session) = self.ensure_session().await {
+            if let Ok(profile) = spclient_catalog::fetch_user_profile(&session, &target).await {
+                return Ok(profile);
+            }
+        }
+        let path = if is_self {
+            "me".to_string()
+        } else {
+            format!("users/{}", encode_path(&target))
+        };
+        let json = self.web_get(&path, &[]).await?;
+        let user_id = json
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| valid_account_id(s))
+            .unwrap_or(&target)
+            .to_string();
+        let nickname = json
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|s| !is_blank(s))
+            .unwrap_or(&user_id)
+            .to_string();
+        let avatar = json
+            .get("images")
+            .and_then(Value::as_array)
+            .and_then(|imgs| imgs.first())
+            .and_then(|img| img.get("url"))
+            .and_then(Value::as_str)
+            .filter(|u| valid_avatar_url(u))
+            .map(str::to_owned);
+        let followers = json
+            .get("followers")
+            .and_then(|f| f.get("total"))
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v.max(0)).ok())
+            .unwrap_or(0);
+        Ok(UserProfile {
+            id: user_id,
+            nickname: cap_text(&nickname, 2048),
+            avatarUrl: avatar,
+            signature: None,
+            playlistCount: 0,
+            follows: 0,
+            followeds: followers,
+        })
+    }
+
+    pub async fn get_like_list_page(
+        &self,
+        req: PagedIdRequest,
+    ) -> Result<IdPage, ProviderError> {
+        let offset = req.offset.max(0) as usize;
+        let limit = (req.limit.max(1) as usize).min(500);
+        if let Ok(session) = self.ensure_session().await {
+            let username = self
+                .resolve_self_username()
+                .await
+                .unwrap_or_else(|_| session.username());
+            if let Ok((ids, has_next_page)) =
+                spclient_catalog::fetch_collection_track_ids(&session, &username).await
+            {
+                if !has_next_page || offset.saturating_add(limit) <= ids.len() {
+                    let page_items: Vec<String> =
+                        ids.iter().skip(offset).take(limit).cloned().collect();
+                    let has_more =
+                        offset.saturating_add(page_items.len()) < ids.len() || has_next_page;
+                    return Ok(IdPage {
+                        total: (!has_next_page)
+                            .then(|| i64::try_from(ids.len()).ok())
+                            .flatten(),
+                        hasMore: has_more,
+                        items: page_items,
+                    });
+                }
+            }
+        }
+
+        let web_limit = limit.min(50);
+        let page = self
+            .web_get(
+                "me/tracks",
+                &[
+                    ("limit", web_limit.to_string()),
+                    ("offset", offset.to_string()),
+                ],
+            )
+            .await?;
+        let items: Vec<String> = page
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| entry.get("track"))
+                    .filter_map(|track| track.get("id").and_then(Value::as_str))
+                    .filter(|id| valid_id(id))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let total = page.get("total").and_then(Value::as_i64);
+        let has_more = page
+            .get("next")
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
+        Ok(IdPage {
+            items,
+            total,
+            hasMore: has_more,
+        })
+    }
+
+    pub async fn get_like_list(&self, id: &str) -> Result<IdList, ProviderError> {
+        let page = self
+            .get_like_list_page(PagedIdRequest {
+                id: id.to_string(),
+                limit: 500,
+                offset: 0,
+            })
+            .await?;
+        Ok(IdList { items: page.items })
+    }
+
+    pub async fn get_user_albums(&self, req: UserListRequest) -> Result<AlbumPage, ProviderError> {
+        let limit = spotify_limit(req.limit);
+        let page = self
+            .web_get(
+                "me/albums",
+                &[
+                    ("limit", limit.to_string()),
+                    ("offset", req.offset.max(0).to_string()),
+                ],
+            )
+            .await?;
+        let items = page
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| entry.get("album"))
+                    .filter_map(web_album)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(AlbumPage {
+            total: page.get("total").and_then(Value::as_i64),
+            hasMore: page.get("next").map(|v| !v.is_null()),
+            items,
+        })
+    }
+
+    pub async fn get_user_follows(&self, req: UserListRequest) -> Result<ArtistPage, ProviderError> {
+        if req.offset > 0 {
+            return Ok(ArtistPage {
+                items: Vec::new(),
+                total: None,
+                hasMore: Some(false),
+            });
+        }
+        let limit = spotify_limit(req.limit);
+        let page = self
+            .web_get(
+                "me/following",
+                &[
+                    ("type", "artist".to_string()),
+                    ("limit", limit.to_string()),
+                ],
+            )
+            .await?;
+        let artists = page
+            .get("artists")
+            .ok_or_else(|| ProviderError::invalid("Spotify following omitted artists"))?;
+        let items = artists
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(web_catalog_artist).collect())
+            .unwrap_or_default();
+        let has_more = artists
+            .get("next")
+            .map(|v| !v.is_null())
+            .or(Some(false));
+        Ok(ArtistPage {
+            total: artists.get("total").and_then(Value::as_i64),
+            hasMore: has_more,
+            items,
+        })
+    }
+
+    pub async fn get_similar_songs(
+        &self,
+        req: SimilarSongsRequest,
+    ) -> Result<TrackPage, ProviderError> {
+        let limit = (req.limit.max(1) as usize).min(100);
+        let session = self.ensure_session().await?;
+        let ids = spclient_catalog::fetch_radio_track_ids(&session, &req.id, limit).await?;
+        let items = self.resolve_tracks_ordered(&ids).await?;
+        Ok(TrackPage {
+            total: i64::try_from(items.len()).ok(),
+            hasMore: Some(false),
+            items,
+        })
+    }
+
+    async fn collect_user_seed_tracks(&self, max_seeds: usize) -> Vec<String> {
+        let mut seeds = Vec::new();
+        if let Ok(likes) = self
+            .get_like_list_page(PagedIdRequest {
+                id: "self".to_string(),
+                limit: 25,
+                offset: 0,
+            })
+            .await
+        {
+            if !likes.items.is_empty() {
+                let start = ((now_epoch_ms() / 60_000) as usize) % likes.items.len();
+                for offset in 0..likes.items.len() {
+                    let id = &likes.items[(start + offset) % likes.items.len()];
+                    if !seeds.contains(id) {
+                        seeds.push(id.clone());
+                        if seeds.len() >= max_seeds {
+                            return seeds;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(playlists) = self
+            .get_user_playlists(PagedIdRequest {
+                id: "self".to_string(),
+                limit: 10,
+                offset: 0,
+            })
+            .await
+        {
+            for pl in playlists.items.iter().take(3) {
+                if let Ok(tracks) = self
+                    .get_playlist_tracks(PagedIdRequest {
+                        id: pl.id.clone(),
+                        limit: 10,
+                        offset: 0,
+                    })
+                    .await
+                {
+                    for tr in tracks.items {
+                        if !seeds.contains(&tr.id) {
+                            seeds.push(tr.id);
+                            if seeds.len() >= max_seeds {
+                                return seeds;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        seeds
+    }
+
+    pub async fn get_personal_fm(&self) -> Result<TrackPage, ProviderError> {
+        let session = self.ensure_session().await?;
+        let seeds = self.collect_user_seed_tracks(2).await;
+        let Some(seed) = seeds.first() else {
+            return Ok(TrackPage {
+                items: Vec::new(),
+                total: Some(0),
+                hasMore: Some(false),
+            });
+        };
+        let ids = spclient_catalog::fetch_radio_track_ids(&session, seed, 20).await?;
+        let items = self.resolve_tracks_ordered(&ids).await?;
+        Ok(TrackPage {
+            total: i64::try_from(items.len()).ok(),
+            hasMore: Some(!items.is_empty()),
+            items,
+        })
+    }
+
+    pub async fn get_recommended_songs(
+        &self,
+        req: RecommendationsRequest,
+    ) -> Result<TrackPage, ProviderError> {
+        let limit = (req.limit.max(1) as usize).min(100);
+        let session = self.ensure_session().await?;
+        let seeds = self.collect_user_seed_tracks(2).await;
+        if seeds.is_empty() {
+            return Ok(TrackPage {
+                items: Vec::new(),
+                total: Some(0),
+                hasMore: Some(false),
+            });
+        }
+        let mut combined_ids = Vec::new();
+        for seed in &seeds {
+            if let Ok(ids) = spclient_catalog::fetch_radio_track_ids(&session, seed, limit).await {
+                for id in ids {
+                    if !combined_ids.contains(&id) {
+                        combined_ids.push(id);
+                        if combined_ids.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+            if combined_ids.len() >= limit {
+                break;
+            }
+        }
+        let items = self.resolve_tracks_ordered(&combined_ids).await?;
+        Ok(TrackPage {
+            total: i64::try_from(items.len()).ok(),
+            hasMore: Some(false),
+            items,
+        })
+    }
+}
+
+fn build_web_cache_key(scope: &str, path: &str, query: &[(&str, String)]) -> String {
+    let mut pairs: Vec<(&str, &str)> = query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    pairs.sort_unstable();
+    let mut out = format!("{scope}|{path}");
+    for (k, v) in pairs {
+        out.push('|');
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
+}
+
+fn rate_limit_message(bucket: &str, wait_secs: u64, api_reason: Option<&str>) -> String {
+    let reason_tag = api_reason
+        .map(|r| format!(" ({r})"))
+        .unwrap_or_default();
+    if bucket == "shared_device_web_api" {
+        format!(
+            "HTTP 429 Too Many Requests{reason_tag}: Spotify 公共桌面 Client ID 触发限流，请等待约 {wait_secs} 秒；建议在音源设置中填写自建 Spotify Developer App 的 web_client_id / web_client_secret 以使用独立搜索配额"
+        )
+    } else {
+        format!("HTTP 429 Too Many Requests{reason_tag}: retry after ~{wait_secs}s")
     }
 }
 
@@ -1579,11 +2574,11 @@ fn valid_account_id(id: &str) -> bool {
         && !id.chars().any(|ch| ch.is_ascii_control())
 }
 
-fn is_blank(value: &str) -> bool {
+pub(crate) fn is_blank(value: &str) -> bool {
     value.trim().is_empty()
 }
 
-fn cap_text(value: &str, max: usize) -> String {
+pub(crate) fn cap_text(value: &str, max: usize) -> String {
     if value.chars().count() <= max {
         value.to_owned()
     } else {
@@ -1603,7 +2598,7 @@ fn optional_text(value: Option<&Value>, max: usize) -> Option<String> {
         .map(|s| cap_text(s, max))
 }
 
-fn optional_url(value: Option<&Value>) -> Option<String> {
+pub(crate) fn optional_url(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
         .map(str::trim)
@@ -2076,6 +3071,37 @@ mod tests {
 
         let socks = Settings::parse(Some(r#"{"proxy":"socks5://127.0.0.1:1080"}"#));
         assert_eq!(socks.proxy, None);
+    }
+
+    #[test]
+    fn settings_parse_custom_web_app_credentials() {
+        let snake = Settings::parse(Some(
+            r#"{"web_client_id":"  cid-123 ","web_client_secret":"sec-456"}"#,
+        ));
+        assert_eq!(snake.custom_web_app(), Some(("cid-123", "sec-456")));
+
+        let camel = Settings::parse(Some(
+            r#"{"webClientId":"cid-abc","webClientSecret":"sec-def"}"#,
+        ));
+        assert_eq!(camel.custom_web_app(), Some(("cid-abc", "sec-def")));
+
+        let partial = Settings::parse(Some(r#"{"web_client_id":"cid-only","web_client_secret":"  "}"#));
+        assert_eq!(partial.custom_web_app(), None);
+    }
+
+    #[test]
+    fn web_cache_key_sorts_query_parameters() {
+        let k1 = build_web_cache_key(
+            "app:cid",
+            "search",
+            &[("q", "abc".to_string()), ("type", "track".to_string())],
+        );
+        let k2 = build_web_cache_key(
+            "app:cid",
+            "search",
+            &[("type", "track".to_string()), ("q", "abc".to_string())],
+        );
+        assert_eq!(k1, k2);
     }
 
     #[test]

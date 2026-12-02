@@ -500,6 +500,139 @@ impl ArtistPage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecommendationsRequest {
+    pub limit: i32,
+    pub mode: String,
+}
+
+impl RecommendationsRequest {
+    pub fn read(r: &mut WireReader) -> Result<Self, WireError> {
+        Ok(Self {
+            limit: r.int()?,
+            mode: r.string()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SimilarSongsRequest {
+    pub id: String,
+    pub limit: i32,
+}
+
+impl SimilarSongsRequest {
+    pub fn read(r: &mut WireReader) -> Result<Self, WireError> {
+        Ok(Self {
+            id: r.string()?,
+            limit: r.int()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UserRequest {
+    pub id: String,
+}
+
+impl UserRequest {
+    pub fn read(r: &mut WireReader) -> Result<Self, WireError> {
+        Ok(Self { id: r.string()? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UserListRequest {
+    pub id: String,
+    pub limit: i32,
+    pub offset: i32,
+}
+
+impl UserListRequest {
+    pub fn read(r: &mut WireReader) -> Result<Self, WireError> {
+        Ok(Self {
+            id: r.string()?,
+            limit: r.int()?,
+            offset: r.int()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UserProfile {
+    pub id: String,
+    pub nickname: String,
+    pub avatarUrl: Option<String>,
+    pub signature: Option<String>,
+    pub playlistCount: i32,
+    pub follows: i32,
+    pub followeds: i32,
+}
+
+impl UserProfile {
+    pub fn write(&self, w: &mut WireWriter) {
+        w.string(&self.id);
+        w.string(&self.nickname);
+        w.optional(self.avatarUrl.as_deref(), |w, s| w.string(s));
+        w.optional(self.signature.as_deref(), |w, s| w.string(s));
+        w.int(self.playlistCount);
+        w.int(self.follows);
+        w.int(self.followeds);
+    }
+
+    pub fn read(r: &mut WireReader) -> Result<Self, WireError> {
+        Ok(Self {
+            id: r.string()?,
+            nickname: r.string()?,
+            avatarUrl: r.optional(|r| r.string())?,
+            signature: r.optional(|r| r.string())?,
+            playlistCount: r.int()?,
+            follows: r.int()?,
+            followeds: r.int()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IdList {
+    pub items: Vec<String>,
+}
+
+impl IdList {
+    pub fn write(&self, w: &mut WireWriter) {
+        w.list(&self.items, |w, item| w.string(item));
+    }
+
+    pub fn read(r: &mut WireReader) -> Result<Self, WireError> {
+        Ok(Self {
+            items: r.list(|r| r.string())?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IdPage {
+    pub items: Vec<String>,
+    pub total: Option<i64>,
+    pub hasMore: bool,
+}
+
+impl IdPage {
+    pub fn write(&self, w: &mut WireWriter) {
+        w.list(&self.items, |w, item| w.string(item));
+        w.optional(self.total.as_ref(), |w, &v| w.long(v));
+        w.bool(self.hasMore);
+    }
+
+    pub fn read(r: &mut WireReader) -> Result<Self, WireError> {
+        Ok(Self {
+            items: r.list(|r| r.string())?,
+            total: r.optional(|r| r.long())?,
+            hasMore: r.bool()?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,5 +689,36 @@ mod tests {
         let mut writer = WireWriter::new();
         writer.bytes(&vec![0u8; MAX_BYTES + 1]);
         assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn extended_models_round_trip_in_contract_order() {
+        let profile = UserProfile {
+            id: "spotify-u1".to_string(),
+            nickname: "Tester".to_string(),
+            avatarUrl: Some("https://i.scdn.co/image/abc".to_string()),
+            signature: None,
+            playlistCount: 12,
+            follows: 34,
+            followeds: 56,
+        };
+        let mut w = WireWriter::new();
+        profile.write(&mut w);
+        let bytes = w.finish().unwrap();
+        let mut r = WireReader::new(&bytes).unwrap();
+        assert_eq!(UserProfile::read(&mut r).unwrap(), profile);
+        r.finish().unwrap();
+
+        let id_page = IdPage {
+            items: vec!["t1".to_string(), "t2".to_string()],
+            total: Some(100),
+            hasMore: true,
+        };
+        let mut w = WireWriter::new();
+        id_page.write(&mut w);
+        let bytes = w.finish().unwrap();
+        let mut r = WireReader::new(&bytes).unwrap();
+        assert_eq!(IdPage::read(&mut r).unwrap(), id_page);
+        r.finish().unwrap();
     }
 }
